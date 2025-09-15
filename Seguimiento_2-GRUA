@@ -1,0 +1,254 @@
+from machine import Pin, PWM, ADC
+import time
+import micropython
+
+# Potenciómetros (usar entradas ADC1: 32–39 para evitar conflictos con WiFi)
+PIN_POT_BASE   = 32   # Rotación base  (Pot 1, 12 bits)
+PIN_POT_BRAZO  = 33   # Elevación brazo (Pot 2, convertido a 10 bits)
+
+# Servos (salidas PWM)
+PIN_SERVO_BASE  = 14
+PIN_SERVO_BRAZO = 27
+
+# Botones con interrupción (pull-up interno, activo en LOW)
+PIN_BTN_HOME = 12     # Interrupción: retorno a home
+PIN_BTN_SEQ  = 13     # Interrupción: rutina predefinida
+
+# LEDs
+PIN_LED_VERDE = 2     # Manual
+PIN_LED_ROJO  = 4     # Automático
+
+# Buzzer (activo alto)
+PIN_BUZZER = 15
+
+# Parámetros de servo (ajústalos a tu servo si hace falta)
+SERVO_FREQ_HZ   = 50                # 50 Hz => periodo 20 ms
+SERVO_PW_MIN_US = 500               # 0°  ~0.5 ms
+SERVO_PW_MAX_US = 2500              # 180° ~2.5 ms
+ANGLE_MIN = 0
+ANGLE_MAX = 180
+
+# "Home" (posición inicial)
+HOME_BASE_DEG  = 90    # base centrada
+HOME_BRAZO_DEG = 10    # brazo abajo (ajusta a tu mecánica)
+
+# Suavizado del movimiento
+STEP_DEG      = 2      # tamaño de paso en grados
+STEP_DELAY_MS = 15     # pausa entre pasos
+
+# Antirrebote
+DEBOUNCE_MS = 200
+
+# ============ INICIALIZACIÓN DE PERIFÉRICOS ============
+
+# ADCs
+adc_base = ADC(Pin(PIN_POT_BASE))
+adc_base.atten(ADC.ATTN_11DB)         # rango aprox 0–3.3 V
+adc_base.width(ADC.WIDTH_12BIT)       # 12 bits (0–4095)
+
+adc_brazo = ADC(Pin(PIN_POT_BRAZO))
+adc_brazo.atten(ADC.ATTN_11DB)
+adc_brazo.width(ADC.WIDTH_12BIT)      # leo a 12b y convierto a 10b por software
+
+# Servos
+pwm_base  = PWM(Pin(PIN_SERVO_BASE),  freq=SERVO_FREQ_HZ, duty=0)
+pwm_brazo = PWM(Pin(PIN_SERVO_BRAZO), freq=SERVO_FREQ_HZ, duty=0)
+
+# LEDs y buzzer
+led_verde = Pin(PIN_LED_VERDE, Pin.OUT, value=0)
+led_rojo  = Pin(PIN_LED_ROJO,  Pin.OUT, value=0)
+buzzer    = Pin(PIN_BUZZER,    Pin.OUT, value=0)
+
+# Botones (pull-up; flanco de bajada)
+btn_home = Pin(PIN_BTN_HOME, Pin.IN, Pin.PULL_UP)
+btn_seq  = Pin(PIN_BTN_SEQ,  Pin.IN, Pin.PULL_UP)
+
+# ============ ESTADOS Y VARIABLES GLOBALES ============
+
+MODE_MANUAL = 0
+MODE_HOME   = 1
+MODE_SEQ    = 2
+
+mode = MODE_MANUAL
+
+last_irq_home_ms = -DEBOUNCE_MS
+last_irq_seq_ms  = -DEBOUNCE_MS
+
+# Estado actual de los servos (seguimiento)
+cur_base_deg  = HOME_BASE_DEG
+cur_brazo_deg = HOME_BRAZO_DEG
+
+# Para la vuelta post-rutina (pose previa)
+saved_base_deg  = HOME_BASE_DEG
+saved_brazo_deg = HOME_BRAZO_DEG
+
+# ============ UTILIDADES ============
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+def angle_to_pulse_us(angle):
+    """Mapea [0..180]° a [SERVO_PW_MIN_US .. SERVO_PW_MAX_US] us."""
+    angle = clamp(angle, ANGLE_MIN, ANGLE_MAX)
+    span = SERVO_PW_MAX_US - SERVO_PW_MIN_US
+    return int(SERVO_PW_MIN_US + (span * angle) // (ANGLE_MAX - ANGLE_MIN))
+
+def write_servo(pwm_obj, angle_deg):
+    # En MicroPython (ESP32) es preciso usar duty_ns para definir el ancho del pulso
+    us = angle_to_pulse_us(angle_deg)
+    pwm_obj.duty_ns(us * 1000)  # microsegundos -> nanosegundos
+
+def read_pot_base_deg():
+    """Pot1 a 12 bits: 0–4095 -> 0–180°"""
+    raw = adc_base.read()               # 0..4095
+    angle = (raw * ANGLE_MAX) // 4095
+    print(angle)
+    return clamp(angle, ANGLE_MIN, ANGLE_MAX)
+
+def read_pot_brazo_deg():
+    """Pot2 a 10 bits (por software): (12b >> 2) = 0–1023 -> 0–180°"""
+    raw12 = adc_brazo.read()            # 0..4095
+    raw10 = raw12 >> 2                  # 0..1023
+    angle = (raw10 * ANGLE_MAX) // 1023
+    return clamp(angle, ANGLE_MIN, ANGLE_MAX)
+
+def set_indicators(manual=False, automatic=False, buzz=False):
+    led_verde.value(1 if manual else 0)
+    led_rojo.value(1 if automatic else 0)
+    buzzer.value(1 if buzz else 0)
+
+def move_smooth(target_base, target_brazo, step=STEP_DEG, delay_ms=STEP_DELAY_MS):
+    """Mueve ambos ejes suavemente hasta los objetivos."""
+    global cur_base_deg, cur_brazo_deg
+
+    tb = clamp(target_base,  ANGLE_MIN, ANGLE_MAX)
+    tr = clamp(target_brazo, ANGLE_MIN, ANGLE_MAX)
+
+    while (cur_base_deg != tb) or (cur_brazo_deg != tr):
+        if cur_base_deg < tb:
+            cur_base_deg = min(cur_base_deg + step, tb)
+        elif cur_base_deg > tb:
+            cur_base_deg = max(cur_base_deg - step, tb)
+
+        if cur_brazo_deg < tr:
+            cur_brazo_deg = min(cur_brazo_deg + step, tr)
+        elif cur_brazo_deg > tr:
+            cur_brazo_deg = max(cur_brazo_deg - step, tr)
+
+        write_servo(pwm_base,  cur_base_deg)
+        write_servo(pwm_brazo, cur_brazo_deg)
+        time.sleep_ms(delay_ms)
+
+def do_beep_pattern(duration_ms=400, pause_ms=120):
+    """Opcional: pitido intermitente en automático para aviso."""
+    buzzer.value(1)
+    time.sleep_ms(duration_ms)
+    buzzer.value(0)
+    time.sleep_ms(pause_ms)
+
+# ============ RUTINA PREDEFINIDA ============
+# Lista de pasos: (base°, brazo°, retardo_ms)
+SECUENCIA = [
+    (90,  30, 300),
+    (120, 50, 350),
+    (60,  60, 300),
+    (90,  20, 250),
+    (100, 40, 350),
+]
+
+def run_sequence_and_return(prev_base, prev_brazo):
+    # Indicadores de automático
+    set_indicators(manual=False, automatic=True, buzz=True)
+    for (b, r, hold_ms) in SECUENCIA:
+        move_smooth(b, r)
+        do_beep_pattern(200, 80)
+        time.sleep_ms(hold_ms)
+    # Volver a pose previa del usuario
+    move_smooth(prev_base, prev_brazo)
+    set_indicators(manual=True, automatic=False, buzz=False)
+
+# ============ GESTIÓN DE INTERRUPCIONES (con antirrebote) ============
+
+def irq_btn_home(pin):
+    global mode, last_irq_home_ms, saved_base_deg, saved_brazo_deg
+    now = time.ticks_ms()
+    if time.ticks_diff(now, last_irq_home_ms) < DEBOUNCE_MS:
+        return
+    last_irq_home_ms = now
+    # Solo actuar si estábamos en manual
+    if mode == MODE_MANUAL:
+        # Guardar pose actual por si se requiere (opcional)
+        saved_base_deg  = cur_base_deg
+        saved_brazo_deg = cur_brazo_deg
+        mode = MODE_HOME
+
+def irq_btn_seq(pin):
+    global mode, last_irq_seq_ms, saved_base_deg, saved_brazo_deg
+    now = time.ticks_ms()
+    if time.ticks_diff(now, last_irq_seq_ms) < DEBOUNCE_MS:
+        return
+    last_irq_seq_ms = now
+    if mode == MODE_MANUAL:
+        # Guardar la pose previa del usuario para restaurar al final
+        saved_base_deg  = cur_base_deg
+        saved_brazo_deg = cur_brazo_deg
+        mode = MODE_SEQ
+
+# Registrar IRQ (flanco de bajada)
+btn_home.irq(trigger=Pin.IRQ_FALLING, handler=irq_btn_home)
+btn_seq.irq(trigger=Pin.IRQ_FALLING,  handler=irq_btn_seq)
+
+# ============ INICIALIZACIÓN DE POSICIONES ============
+# Llevar servos a home al inicio
+write_servo(pwm_base,  HOME_BASE_DEG)
+write_servo(pwm_brazo, HOME_BRAZO_DEG)
+cur_base_deg  = HOME_BASE_DEG
+cur_brazo_deg = HOME_BRAZO_DEG
+set_indicators(manual=True, automatic=False, buzz=False)
+
+# ============ BUCLE PRINCIPAL ============
+try:
+    while True:
+        if mode == MODE_MANUAL:
+            # Indicadores
+            set_indicators(manual=True, automatic=False, buzz=False)
+            # Leer potenciómetros y mover en tiempo real
+            base_cmd  = read_pot_base_deg()   # 12 bits
+            brazo_cmd = read_pot_brazo_deg()  # 10 bits (convertido)
+            # Limitar si tu mecánica no admite todo el rango
+            base_cmd  = clamp(base_cmd,  0, 180)
+            brazo_cmd = clamp(brazo_cmd, 0, 180)
+
+            # Actualizar si cambiaron lo suficiente (opcional: umbral de ruido)
+            if abs(base_cmd - cur_base_deg) >= 1:
+                cur_base_deg = base_cmd
+                write_servo(pwm_base, cur_base_deg)
+            if abs(brazo_cmd - cur_brazo_deg) >= 1:
+                cur_brazo_deg = brazo_cmd
+                write_servo(pwm_brazo, cur_brazo_deg)
+
+            time.sleep_ms(10)
+
+        elif mode == MODE_HOME:
+            # Automático: retorno a home
+            set_indicators(manual=False, automatic=True, buzz=True)
+            # Beep durante el retorno
+            for _ in range(3):
+                do_beep_pattern(180, 60)
+            move_smooth(HOME_BASE_DEG, HOME_BRAZO_DEG)
+            # Volver a manual
+            mode = MODE_MANUAL
+            set_indicators(manual=True, automatic=False, buzz=False)
+
+        elif mode == MODE_SEQ:
+            # Ejecutar secuencia y volver a pose previa
+            run_sequence_and_return(saved_base_deg, saved_brazo_deg)
+            mode = MODE_MANUAL
+
+except KeyboardInterrupt:
+    # Apagar PWM y salidas con Ctrl+C
+    pwm_base.deinit()
+    pwm_brazo.deinit()
+    led_verde.value(0)
+    led_rojo.value(0)
+    buzzer.value(0)
